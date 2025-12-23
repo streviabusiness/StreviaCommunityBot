@@ -1,5 +1,5 @@
 {
-"token": "MTQzODkzMTQ2MzYyNDk4NjY3NA.GZEGF_.Ual_GF6aECEtP1q5YitcOV9Tg7Bk_4s0Lz2re4",
+"token": "MTQzODkzMTQ2MzYyNDk4NjY3NA.GEFAhl.TbQg-tDMkoMJOcD9LEll6gt8MqIpRFTasBFWqI",
   "prefix": "!"
 "1419264422651756617_1421849464032727071_1421842461612965998": {
     "guild_id": 1419264422651756617,
@@ -99,4 +99,5 @@
     "interval": "3d",
     "interval_seconds": 259200
   }
+
 }
