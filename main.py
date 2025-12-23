@@ -1,0 +1,518 @@
+import discord
+from discord import app_commands
+from discord.ext import commands
+import json
+import os
+from datetime import datetime, timedelta
+import re
+from flask import Flask
+from threading import Thread
+
+with open("cooldowns.json", "r") as f:
+    try:
+        json.load(f)
+    except json.JSONDecodeError:
+        print("❌ cooldowns.json defekt, erstelle Backup")
+        import shutil
+        shutil.copy("cooldowns.json", "cooldowns.json.bak")
+        open("cooldowns.json", "w").write("{}")
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+CONFIG_FILE = "config.json"
+COOLDOWNS_FILE = "cooldowns.json"
+INVITES_FILE = "invites.json"
+INVITE_REWARDS_FILE = "invite_rewards.json"
+
+def load_json(filename):
+    if os.path.exists(filename):
+        try:
+            with open(filename, 'r') as f:
+                return json.load(f)
+        except (json.JSONDecodeError, IOError) as e:
+            print(f"❌ Fehler beim Laden von {filename}: {e}")
+            print(f"Erstelle Backup und verwende leeres Dictionary...")
+            try:
+                backup_name = f"{filename}.backup"
+                if os.path.exists(filename):
+                    os.rename(filename, backup_name)
+                    print(f"Backup erstellt: {backup_name}")
+            except Exception as backup_error:
+                print(f"Konnte kein Backup erstellen: {backup_error}")
+            return {}
+    return {}
+
+def save_json(filename, data):
+    try:
+        temp_filename = f"{filename}.tmp"
+        with open(temp_filename, 'w') as f:
+            json.dump(data, f, indent=2)
+        os.replace(temp_filename, filename)
+    except (IOError, OSError) as e:
+        print(f"❌ Fehler beim Speichern von {filename}: {e}")
+
+def parse_interval(interval_str):
+    match = re.match(r'(\d+)([dhm])', interval_str.lower())
+    if not match:
+        return None
+
+    amount, unit = match.groups()
+    amount = int(amount)
+
+    if unit == 'd':
+        return timedelta(days=amount)
+    elif unit == 'h':
+        return timedelta(hours=amount)
+    elif unit == 'm':
+        return timedelta(minutes=amount)
+    return None
+
+def format_timedelta(td):
+    total_seconds = int(td.total_seconds())
+    days = total_seconds // 86400
+    hours = (total_seconds % 86400) // 3600
+    minutes = (total_seconds % 3600) // 60
+    seconds = total_seconds % 60
+
+    parts = []
+    if days > 0:
+        parts.append(f"{days} Tag{'e' if days != 1 else ''}")
+    if hours > 0:
+        parts.append(f"{hours} Stunde{'n' if hours != 1 else ''}")
+    if minutes > 0:
+        parts.append(f"{minutes} Minute{'n' if minutes != 1 else ''}")
+    if seconds > 0 and not parts:
+        parts.append(f"{seconds} Sekunde{'n' if seconds != 1 else ''}")
+
+    return ", ".join(parts) if parts else "0 Sekunden"
+
+@bot.event
+async def on_ready():
+    print(f'{bot.user} ist online und bereit!')
+    try:
+        synced = await bot.tree.sync()
+        print(f'{len(synced)} Slash-Commands synchronisiert')
+    except Exception as e:
+        print(f'Fehler beim Synchronisieren der Commands: {e}')
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.MissingPermissions):
+        await interaction.response.send_message(
+            "❌ Du brauchst die **Server verwalten** Berechtigung, um diesen Command zu nutzen!",
+            ephemeral=True
+        )
+    else:
+        await interaction.response.send_message(
+            f"❌ Ein Fehler ist aufgetreten: {str(error)}",
+            ephemeral=True
+        )
+CONFIG_FILE = "config.json"
+COOLDOWNS_FILE = "cooldowns.json"
+
+def load_json(filename):
+    if os.path.exists(filename):
+        try:
+            with open(filename, "r") as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"Fehler beim Laden von {filename}: {e}")
+            return {}
+    return {}
+
+def format_timedelta(td):
+    total_seconds = int(td.total_seconds())
+    days = total_seconds // 86400
+    hours = (total_seconds % 86400) // 3600
+    minutes = (total_seconds % 3600) // 60
+    seconds = total_seconds % 60
+
+    parts = []
+    if days > 0:
+        parts.append(f"{days} Tag{'e' if days != 1 else ''}")
+    if hours > 0:
+        parts.append(f"{hours} Stunde{'n' if hours != 1 else ''}")
+    if minutes > 0:
+        parts.append(f"{minutes} Minute{'n' if minutes != 1 else ''}")
+    if seconds > 0 and not parts:
+        parts.append(f"{seconds} Sekunde{'n' if seconds != 1 else ''}")
+
+    return ", ".join(parts) if parts else "0 Sekunden"
+
+# --- Slash-Command ---
+
+
+# cooldown-show-command
+
+@bot.tree.command(name="show-cooldowns", description="Zeige alle aktiven Cooldowns pro Rolle und Channel")
+@app_commands.checks.has_permissions(administrator=True)
+async def show_cooldowns(interaction: discord.Interaction):
+    config = load_json(CONFIG_FILE)
+    cooldowns = load_json(COOLDOWNS_FILE)
+
+    if not config:
+        await interaction.response.send_message("Keine Cooldowns konfiguriert.", ephemeral=True)
+        return
+
+    lines = []
+    for key, rule in config.items():
+        guild = interaction.guild
+        channel = guild.get_channel(rule["channel_id"])
+        role = guild.get_role(rule["role_id"])
+        interval = rule["interval"]
+        interval_seconds = rule["interval_seconds"]
+
+        # Zähle, wie viele User gerade im Cooldown sind
+        active_users = []
+        for user_key, timestamp in cooldowns.items():
+            parts = user_key.split("_")
+            if len(parts) != 4:
+                continue
+            g_id, c_id, r_id, u_id = parts
+            if int(g_id) == guild.id and int(c_id) == channel.id and int(r_id) == role.id:
+                last_time = datetime.fromisoformat(timestamp)
+                remaining = timedelta(seconds=interval_seconds) - (datetime.now() - last_time)
+                if remaining.total_seconds() > 0:
+                    member = guild.get_member(int(u_id))
+                    if member:
+                        active_users.append(f"{member.display_name} ({format_timedelta(remaining)})")
+
+        lines.append(f"**Channel:** {channel.mention} | **Rolle:** {role.mention} | Intervall: {interval}\n"
+                     f"Aktive Cooldowns: {len(active_users)}\n"
+                     + ("\n".join(active_users) if active_users else "Keine aktiven User") + "\n")
+
+    message = "\n".join(lines)
+    if len(message) > 2000:  # Discord Nachrichtenlimit
+        message = message[:1990] + "\n…"
+
+    await interaction.response.send_message(message, ephemeral=True)
+
+
+# Cooldown-set-command
+
+
+@bot.tree.command(name="set-window", description="Setze ein Message-Cooldown-Fenster für eine Rolle in einem Channel")
+@app_commands.describe(
+    role="Die Rolle, für die das Cooldown gelten soll",
+    channel="Der Channel, in dem das Cooldown aktiv ist",
+    interval="Das Cooldown-Intervall (z.B. 3d, 7d, 12h, 30m)"
+)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def set_window(interaction: discord.Interaction, role: discord.Role, channel: discord.TextChannel, interval: str):
+    parsed_interval = parse_interval(interval)
+
+    if parsed_interval is None:
+        await interaction.response.send_message(
+            "❌ Ungültiges Intervall-Format! Nutze z.B.: `3d` (3 Tage), `12h` (12 Stunden), `30m` (30 Minuten)",
+            ephemeral=True
+        )
+        return
+
+    config = load_json(CONFIG_FILE)
+
+    key = f"{interaction.guild_id}_{channel.id}_{role.id}"
+    config[key] = {
+        "guild_id": interaction.guild_id,
+        "channel_id": channel.id,
+        "role_id": role.id,
+        "interval": interval,
+        "interval_seconds": int(parsed_interval.total_seconds())
+    }
+
+    save_json(CONFIG_FILE, config)
+
+    await interaction.response.send_message(
+        f"✅ **Cooldown-Fenster erstellt!**\n"
+        f"📍 **Channel:** {channel.mention}\n"
+        f"👥 **Rolle:** {role.mention}\n"
+        f"⏱️ **Intervall:** {interval} ({format_timedelta(parsed_interval)})\n\n"
+        f"User mit dieser Rolle können nur alle **{format_timedelta(parsed_interval)}** eine Nachricht senden.",
+        ephemeral=True
+    )
+
+@bot.event
+async def on_message(message):
+    try:
+        if message.author.bot:
+            return
+
+        await bot.process_commands(message)
+
+        if not message.guild:
+            return
+
+        config = load_json(CONFIG_FILE)
+        cooldowns = load_json(COOLDOWNS_FILE)
+
+        # Alle Regeln im aktuellen Channel für aktuelle Guild
+        applicable_rules = [
+            rule for key, rule in config.items()
+            if rule["channel_id"] == message.channel.id and rule["guild_id"] == message.guild.id
+        ]
+
+        # Sammle alle Rollen des Users, die eine Regel haben
+        user_roles_with_rules = [
+            rule for rule in applicable_rules
+            if any(r.id == rule["role_id"] for r in message.author.roles)
+        ]
+
+        if not user_roles_with_rules:
+            return  # keine Regel für diese Rollen
+
+        # Wähle die Rolle mit dem KÜRZESTEN Cooldown
+        rule_to_apply = min(user_roles_with_rules, key=lambda r: r["interval_seconds"])
+        role_id = rule_to_apply["role_id"]
+
+        # user_key jetzt rollenabhängig
+        user_key = f"{message.guild.id}_{message.channel.id}_{role_id}_{message.author.id}"
+
+        # Prüfen, ob Cooldown aktiv ist
+        if user_key in cooldowns:
+            try:
+                last_message_time = datetime.fromisoformat(cooldowns[user_key])
+                interval_seconds = rule_to_apply["interval_seconds"]
+                time_passed = (datetime.now() - last_message_time).total_seconds()
+
+                if time_passed < interval_seconds:
+                    remaining = timedelta(seconds=interval_seconds - time_passed)
+
+                    try:
+                        await message.delete()
+                        warning = await message.channel.send(
+                            f"⏳ {message.author.mention}, du kannst erst in **{format_timedelta(remaining)}** wieder schreiben!"
+                        )
+                        await warning.delete(delay=5)
+                    except discord.Forbidden:
+                        print(f"Keine Berechtigung, Nachricht von {message.author} zu löschen")
+
+                    return
+            except (ValueError, KeyError) as e:
+                print(f"❌ Fehler beim Parsen des Cooldown-Zeitstempels für {user_key}: {e}")
+                del cooldowns[user_key]
+
+        # Cooldown starten / aktualisieren
+        cooldowns[user_key] = datetime.now().isoformat()
+        save_json(COOLDOWNS_FILE, cooldowns)
+
+    except Exception as e:
+        print(f"❌ Fehler in on_message: {e}")
+
+
+# ===== INVITE TRACKING & LEADERBOARD =====
+
+def get_guild_invites_key(guild_id):
+    return f"guild_{guild_id}"
+
+@bot.event
+async def on_member_join(member):
+    """Prüfe wer den Member eingeladen hat"""
+    try:
+        guild = member.guild
+        guild_key = get_guild_invites_key(guild.id)
+        invites_data = load_json(INVITES_FILE)
+        
+        if guild_key not in invites_data:
+            invites_data[guild_key] = {}
+        
+        try:
+            guild_invites = await guild.invites()
+            invites_dict = {invite.code: invite for invite in guild_invites}
+            
+            # Vergleiche mit gespeicherten Invites
+            guild_invites_dict = invites_data[guild_key]
+            
+            for code, invite in invites_dict.items():
+                if code not in guild_invites_dict:
+                    guild_invites_dict[code] = {"uses": 0, "inviter_id": invite.inviter.id if invite.inviter else None}
+                
+                old_uses = guild_invites_dict[code].get("uses", 0)
+                new_uses = invite.uses
+                
+                if new_uses > old_uses:
+                    inviter_id = invite.inviter.id if invite.inviter else None
+                    if inviter_id:
+                        user_key = f"{guild.id}_{inviter_id}"
+                        if user_key not in guild_invites_dict:
+                            guild_invites_dict[user_key] = {
+                                "inviter_id": inviter_id,
+                                "invited": [],
+                                "left": []
+                            }
+                        
+                        guild_invites_dict[user_key]["invited"].append({
+                            "user_id": member.id,
+                            "username": member.name,
+                            "join_time": datetime.now().isoformat()
+                        })
+                
+                guild_invites_dict[code]["uses"] = new_uses
+            
+            invites_data[guild_key] = guild_invites_dict
+            save_json(INVITES_FILE, invites_data)
+            
+            # Prüfe auf Invite Rewards
+            rewards = load_json(INVITE_REWARDS_FILE)
+            reward_key = str(guild.id)
+            if reward_key in rewards:
+                reward_config = rewards[reward_key]
+                user_key = f"{guild.id}_{member.id}"
+                if user_key in guild_invites_dict:
+                    total_invites = len(guild_invites_dict[user_key].get("invited", []))
+                    threshold = reward_config.get("threshold", 10)
+                    role_id = reward_config.get("role_id")
+                    
+                    if total_invites >= threshold and role_id:
+                        role = guild.get_role(role_id)
+                        inviter = guild.get_member(member.id)
+                        if role and inviter:
+                            try:
+                                await inviter.add_roles(role)
+                                print(f"✅ {inviter.name} erhielt die Rolle {role.name} (mit {total_invites} Invites)")
+                            except:
+                                pass
+        except:
+            pass
+    except Exception as e:
+        print(f"Fehler in on_member_join: {e}")
+
+@bot.event
+async def on_member_remove(member):
+    """Aktualisiere wenn jemand den Server verlässt"""
+    try:
+        guild = member.guild
+        guild_key = get_guild_invites_key(guild.id)
+        invites_data = load_json(INVITES_FILE)
+        
+        if guild_key in invites_data:
+            guild_invites_dict = invites_data[guild_key]
+            # Durchsuche alle Inviters und markiere als left
+            for key, value in guild_invites_dict.items():
+                if isinstance(value, dict) and "invited" in value:
+                    for invite_record in value.get("invited", []):
+                        if invite_record.get("user_id") == member.id and invite_record not in value.get("left", []):
+                            if "left" not in value:
+                                value["left"] = []
+                            value["left"].append(invite_record)
+            
+            save_json(INVITES_FILE, invites_data)
+    except Exception as e:
+        print(f"Fehler in on_member_remove: {e}")
+
+@bot.tree.command(name="leaderboard", description="Zeige das Invite-Leaderboard des Servers")
+async def leaderboard(interaction: discord.Interaction):
+    """Zeige Invite-Leaderboard"""
+    try:
+        guild = interaction.guild
+        guild_key = get_guild_invites_key(guild.id)
+        invites_data = load_json(INVITES_FILE)
+        
+        if guild_key not in invites_data:
+            await interaction.response.send_message("Keine Invite-Daten vorhanden.", ephemeral=True)
+            return
+        
+        guild_invites_dict = invites_data[guild_key]
+        
+        # Sammle Statistiken
+        stats = []
+        for key, value in guild_invites_dict.items():
+            if isinstance(value, dict) and "inviter_id" in value:
+                inviter_id = value.get("inviter_id")
+                invited = value.get("invited", [])
+                left = value.get("left", [])
+                still_here = len(invited) - len(left)
+                
+                stats.append({
+                    "user_id": inviter_id,
+                    "total": len(invited),
+                    "active": max(0, still_here),
+                    "left": len(left)
+                })
+        
+        if not stats:
+            await interaction.response.send_message("Keine Einladungen vorhanden.", ephemeral=True)
+            return
+        
+        # Sortiere nach Gesamt-Invites
+        stats.sort(key=lambda x: x["total"], reverse=True)
+        
+        # Erstelle Leaderboard
+        embed = discord.Embed(
+            title="📊 Invite Leaderboard",
+            color=discord.Color.blue()
+        )
+        
+        leaderboard_text = ""
+        for idx, stat in enumerate(stats[:10], 1):
+            member = guild.get_member(stat["user_id"])
+            name = member.name if member else f"Unknown ({stat['user_id']})"
+            leaderboard_text += f"{idx}. **{name}** - {stat['total']} Gesamt | {stat['active']} Aktiv | {stat['left']} Weg\n"
+        
+        embed.description = leaderboard_text if leaderboard_text else "Keine Daten"
+        embed.set_footer(text=f"Gesamt Invites: {sum(s['total'] for s in stats)}")
+        
+        await interaction.response.send_message(embed=embed)
+    except Exception as e:
+        await interaction.response.send_message(f"❌ Fehler: {str(e)}", ephemeral=True)
+
+@bot.tree.command(name="set-invite-reward", description="Setze eine Rolle die bei X Invites verliehen wird")
+@app_commands.describe(
+    threshold="Anzahl der Invites für die Rolle",
+    role="Die Rolle die verliehen wird"
+)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def set_invite_reward(interaction: discord.Interaction, threshold: int, role: discord.Role):
+    """Konfiguriere Invite Rewards"""
+    if threshold < 1:
+        await interaction.response.send_message("❌ Der Threshold muss mindestens 1 sein.", ephemeral=True)
+        return
+    
+    rewards = load_json(INVITE_REWARDS_FILE)
+    rewards[str(interaction.guild_id)] = {
+        "threshold": threshold,
+        "role_id": role.id,
+        "role_name": role.name
+    }
+    save_json(INVITE_REWARDS_FILE, rewards)
+    
+    await interaction.response.send_message(
+        f"✅ **Invite-Reward konfiguriert!**\n"
+        f"Nach **{threshold}** Invites erhält man die Rolle: {role.mention}",
+        ephemeral=True
+    )
+
+
+# Flask Server für Replit Port 5000
+app = Flask(__name__)
+
+@app.route('/')
+def health_check():
+    return "Bot is running!", 200
+
+def run_flask():
+    """Starte Flask Web-Server auf Port 5000"""
+    app.run(host='0.0.0.0', port=5000, debug=False, use_reloader=False)
+
+def run_bot_sync(token):
+    """Starte Discord Bot"""
+    bot.run(token)
+
+if __name__ == "__main__":
+    token = os.getenv('DISCORD_BOT_TOKEN')
+    if not token:
+        config = load_json(CONFIG_FILE)
+        token = config.get("token")
+
+    if not token:
+        print("❌ FEHLER: DISCORD_BOT_TOKEN nicht gefunden!")
+    else:
+        # Starte Flask in Hintergrund-Thread
+        flask_thread = Thread(target=run_flask, daemon=True)
+        flask_thread.start()
+        print("🌐 Flask Server läuft auf Port 5000...")
+        
+        # Starte Discord Bot im Main Thread
+        run_bot_sync(token)
